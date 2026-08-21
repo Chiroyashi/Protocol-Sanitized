@@ -25,6 +25,9 @@ export default function App() {
   // Ledger state persisted in localStorage
   const [ledger, setLedger] = useState<Record<string, LedgerStatus>>({})
 
+  // Active mobile tab state
+  const [activeTab, setActiveTab] = useState<'grid' | 'ledger' | 'mission'>('grid')
+
   // Load ledger on mount/room join
   useEffect(() => {
     if (roomCode && playerId) {
@@ -344,7 +347,7 @@ export default function App() {
   const isAwaitingRefute = isPendingRefute && isPendingRefute.askerId === playerId
 
   return (
-    <div className="min-h-screen bg-gray-950 text-gray-200 p-4 font-sans">
+    <div className="min-h-screen bg-gray-950 text-gray-200 p-4 pb-24 lg:pb-4 font-sans">
       {/* Evidence Banner */}
       {lastShownCard && (
         <div className="fixed top-4 left-1/2 -translate-x-1/2 bg-cyan-950 border-2 border-cyan-400 p-4 rounded-lg shadow-2xl z-50 max-w-sm w-full flex flex-col items-center">
@@ -420,17 +423,17 @@ export default function App() {
         </div>
 
         {/* Turn Status / Actions */}
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
           {gameState.phase === 'playing' ? (
             <>
               {isAwaitingRefute && (
-                <div className="text-xs bg-yellow-950 text-yellow-400 border border-yellow-800 px-3 py-2 rounded font-mono animate-pulse">
+                <div className="text-xs bg-yellow-950 text-yellow-400 border border-yellow-800 px-3 py-2 rounded font-mono animate-pulse w-full md:w-auto text-center md:text-left">
                   Awaiting Refutation Choice from {gameState.players.find((p: any) => p.id === isPendingRefute.refuterId)?.name}...
                 </div>
               )}
 
               {!isPendingRefute && isActiveTurn && !self?.eliminated && (
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
                   <div className="bg-cyan-950 border border-cyan-800 px-3 py-1.5 rounded font-mono text-xs text-cyan-300">
                     {self.ap} AP
                   </div>
@@ -442,7 +445,7 @@ export default function App() {
                       setShowSuggest(true)
                     }}
                     disabled={self.location === null}
-                    className="bg-cyan-600 hover:bg-cyan-500 disabled:bg-gray-800 disabled:text-gray-650 disabled:cursor-not-allowed text-gray-950 font-bold px-3 py-1.5 rounded text-xs transition"
+                    className="flex-1 sm:flex-initial bg-cyan-600 hover:bg-cyan-500 disabled:bg-gray-800 disabled:text-gray-650 disabled:cursor-not-allowed text-gray-950 font-bold px-3 py-1.5 rounded text-xs transition"
                     title={self.location === null ? "Move to a server node first to suggest" : "Suggest"}
                   >
                     SUGGEST
@@ -455,14 +458,14 @@ export default function App() {
                       setDraftTarget(TARGETS[0].id)
                       setShowAccuse(true)
                     }}
-                    className="bg-rose-600 hover:bg-rose-500 text-white font-bold px-3 py-1.5 rounded text-xs transition"
+                    className="flex-1 sm:flex-initial bg-rose-600 hover:bg-rose-500 text-white font-bold px-3 py-1.5 rounded text-xs transition"
                   >
                     ACCUSE
                   </button>
 
                   <button
                     onClick={handleEndTurn}
-                    className="bg-gray-800 hover:bg-gray-700 text-gray-300 font-semibold px-3 py-1.5 rounded text-xs transition"
+                    className="flex-1 sm:flex-initial bg-gray-800 hover:bg-gray-700 text-gray-300 font-semibold px-3 py-1.5 rounded text-xs transition"
                   >
                     PASS
                   </button>
@@ -470,11 +473,11 @@ export default function App() {
               )}
             </>
           ) : (
-            <div className="bg-emerald-950 border border-emerald-800 px-4 py-2 rounded text-emerald-300 text-sm font-semibold flex items-center gap-4">
+            <div className="bg-emerald-950 border border-emerald-800 px-4 py-2 rounded text-emerald-300 text-sm font-semibold flex flex-col sm:flex-row items-center gap-4 w-full sm:w-auto text-center sm:text-left">
               <span>Sealed Envelope: {gameState.envelope && `${CARD_BY_ID.get(gameState.envelope.hacker)?.name} // ${CARD_BY_ID.get(gameState.envelope.vector)?.name} // ${CARD_BY_ID.get(gameState.envelope.target)?.name}`}</span>
               <button
                 onClick={handleExitRoom}
-                className="bg-emerald-800 hover:bg-emerald-700 text-white text-xs font-bold px-3 py-1 rounded transition"
+                className="bg-emerald-800 hover:bg-emerald-700 text-white text-xs font-bold px-3 py-1 rounded transition w-full sm:w-auto"
               >
                 LEAVE ROOM
               </button>
@@ -487,7 +490,7 @@ export default function App() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
 
         {/* Column 1: Board & Location details */}
-        <div className="space-y-4">
+        <div className={`space-y-4 ${activeTab === 'grid' ? 'block' : 'hidden lg:block'}`}>
           <div className="bg-gray-900 border border-gray-800 rounded-lg p-4 flex flex-col items-center">
             <h2 className="text-sm font-bold text-cyan-400 mb-4 uppercase tracking-wider w-full">Network Grid</h2>
 
@@ -590,7 +593,7 @@ export default function App() {
         </div>
 
         {/* Column 2: Digital Deduction Ledger */}
-        <div>
+        <div className={activeTab === 'ledger' ? 'block' : 'hidden lg:block'}>
           <div className="bg-gray-900 border border-gray-800 rounded-lg p-4 h-[440px] flex flex-col">
             <h2 className="text-sm font-bold text-cyan-400 mb-2 uppercase tracking-wider">Deduction Ledger</h2>
             <div className="flex-1 overflow-y-auto pr-1 space-y-3">
@@ -656,7 +659,7 @@ export default function App() {
         </div>
 
         {/* Column 3: Hand, Players list & Logs */}
-        <div className="space-y-4">
+        <div className={`space-y-4 ${activeTab === 'mission' ? 'block' : 'hidden lg:block'}`}>
           {/* Card Hand */}
           <div className="bg-gray-900 border border-gray-800 rounded-lg p-4">
             <h2 className="text-sm font-bold text-cyan-400 mb-3 uppercase tracking-wider">Your Hand ({self?.hand.length})</h2>
@@ -830,6 +833,39 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Bottom Navigation for Mobile */}
+      <div className="fixed bottom-0 left-0 right-0 bg-gray-900 border-t border-gray-800 lg:hidden z-30">
+        <div className="grid grid-cols-3 h-16">
+          <button
+            onClick={() => setActiveTab('grid')}
+            className={`flex flex-col items-center justify-center text-xs font-mono tracking-wider ${
+              activeTab === 'grid' ? 'text-cyan-400 font-bold bg-cyan-950/20' : 'text-gray-400'
+            }`}
+          >
+            <span className="text-lg mb-0.5">🌐</span>
+            <span>GRID</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('ledger')}
+            className={`flex flex-col items-center justify-center text-xs font-mono tracking-wider ${
+              activeTab === 'ledger' ? 'text-cyan-400 font-bold bg-cyan-950/20' : 'text-gray-400'
+            }`}
+          >
+            <span className="text-lg mb-0.5">📋</span>
+            <span>LEDGER</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('mission')}
+            className={`flex flex-col items-center justify-center text-xs font-mono tracking-wider ${
+              activeTab === 'mission' ? 'text-cyan-400 font-bold bg-cyan-950/20' : 'text-gray-400'
+            }`}
+          >
+            <span className="text-lg mb-0.5">🕵️</span>
+            <span>MISSION</span>
+          </button>
+        </div>
+      </div>
     </div>
   )
 }
