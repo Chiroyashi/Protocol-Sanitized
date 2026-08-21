@@ -1,0 +1,35 @@
+{
+  "name": "protocol",
+  "version": "0.1.0",
+  "description": "Protocol: Sanitized — deduction game engine (Cluedo-style mechanics, cyber theme)",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p tsconfig.json && npm run client:build",
+    "client:build": "vite build",
+    "client:dev": "vite",
+    "client:typecheck": "tsc -p client/tsconfig.json --noEmit",
+    "typecheck": "tsc --noEmit -p src/tsconfig.test.json && npm run client:typecheck",
+    "test": "node --test --import tsx src/engine.test.ts src/server.test.ts",
+    "server": "tsx src/server.ts",
+    "sim": "tsx src/sim.ts"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/react": "^18.3.1",
+    "@types/react-dom": "^18.3.1",
+    "@types/ws": "^8.5.10",
+    "@vitejs/plugin-react": "^4.3.1",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.41",
+    "tailwindcss": "^3.4.10",
+    "tsx": "^4.23.12",
+    "typescript": "^5.6.3",
+    "vite": "^5.4.2"
+  }
+}
