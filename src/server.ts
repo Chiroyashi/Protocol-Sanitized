@@ -1,4 +1,5 @@
 import http from 'node:http'
+import { randomBytes } from 'node:crypto'
 import { URL } from 'node:url'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -18,10 +19,22 @@ interface Room {
   phase: 'lobby' | 'playing' | 'over'
   players: Player[]
   gameState: GameState | null
+  hostId?: string
+  dev?: boolean
+  devOwnerId?: string
+  pendingResolution?: {
+    askerId: string
+    guess: Guess
+    refutedById: string | null
+    shownCard: Card | null
+    acknowledged: string[]
+  } | null
 }
 
 const rooms = new Map<string, Room>()
 const activeConnections = new Map<string, WebSocket>()
+const devTokens = new Set<string>()
+const devViews = new Map<WebSocket, string>()
 
 interface RoomTimers {
   turnTimer?: NodeJS.Timeout
@@ -80,6 +93,7 @@ function sanitizeState(state: GameState, playerId: string): any {
     activePlayerIndex: state.activePlayerIndex,
     turnNumber: state.turnNumber,
     log: state.log,
+    history: state.history,
     pendingRefutation: state.pendingRefutation
       ? {
           askerId: state.pendingRefutation.askerId,
@@ -100,6 +114,8 @@ function sanitizeState(state: GameState, playerId: string): any {
       hand: p.id === playerId || state.phase === 'over' ? p.hand : undefined,
       handSize: p.hand.length,
     })),
+    doors: state.doors,
+    adjacency: state.adjacency,
     envelope: state.phase === 'over' ? state.envelope : undefined,
   }
 }
@@ -109,6 +125,7 @@ function getRoomSnapshot(room: Room, playerId: string): any {
     return {
       code: room.code,
       phase: 'lobby',
+      hostId: room.hostId,
       players: room.players.map((p) => ({
         id: p.id,
         name: p.name,
@@ -122,7 +139,17 @@ function getRoomSnapshot(room: Room, playerId: string): any {
     return {
       code: room.code,
       phase: room.phase,
+      hostId: room.hostId,
       ...sanitized,
+      pendingResolution: room.pendingResolution
+        ? {
+            askerId: room.pendingResolution.askerId,
+            guess: room.pendingResolution.guess,
+            refutedById: room.pendingResolution.refutedById,
+            shownCard: room.pendingResolution.askerId === playerId ? room.pendingResolution.shownCard : null,
+            acknowledged: room.pendingResolution.acknowledged,
+          }
+        : null,
       players: sanitized.players.map((p: any) => {
         const roomPlayer = room.players.find((rp) => rp.id === p.id)
         return {
@@ -133,7 +160,14 @@ function getRoomSnapshot(room: Room, playerId: string): any {
     }
   }
 
-  return { code: room.code, phase: room.phase }
+  return { code: room.code, phase: room.phase, hostId: room.hostId }
+}
+
+function activeSocketForPlayer(room: Room, playerId: string): WebSocket | undefined {
+  for (const [ws, viewId] of devViews) {
+    if (viewId === playerId && ws.readyState === WebSocket.OPEN) return ws
+  }
+  return activeConnections.get(playerId)
 }
 
 function broadcastToRoom(room: Room, data: any) {
@@ -153,11 +187,192 @@ function broadcastState(room: Room) {
       ws.send(
         JSON.stringify({
           type: 'state',
-          state: getRoomSnapshot(room, player.id),
+          state: getRoomSnapshot(room, devViews.get(ws) || player.id),
         }),
       )
     }
   }
+}
+
+function requireDevToken(token: unknown) {
+  if (typeof token !== 'string' || !devTokens.has(token)) throw new Error('Invalid dev token')
+}
+
+function dissolveRoom(room: Room) {
+  broadcastToRoom(room, { type: 'dissolved', message: 'Room was dissolved by the host.' })
+  for (const p of room.players) {
+    const ws = activeConnections.get(p.id)
+    if (ws) devViews.delete(ws)
+    ws?.close(4000, 'Room dissolved')
+    activeConnections.delete(p.id)
+  }
+  clearRoomTimers(room.code)
+  rooms.delete(room.code)
+}
+
+function autoResolveRefutation(room: Room): boolean {
+  if (room.phase !== 'playing' || !room.gameState) return false
+  const state = room.gameState
+  const pending = state.pendingRefutation
+  if (!pending || pending.matchingCards.length === 0) return false
+
+  const refuter = room.players.find((p) => p.id === pending.refuterId)
+  const res = submitRefutation(state, pending.refuterId, pending.matchingCards[0].id)
+  if (!res.ok) return false
+
+  broadcastToRoom(room, {
+    type: 'log',
+    message: `${refuter?.name || 'Someone'}'s refutation timed out. Auto-refuted.`,
+  })
+  const askerWs = activeSocketForPlayer(room, pending.askerId)
+  if (askerWs && askerWs.readyState === WebSocket.OPEN) {
+    askerWs.send(JSON.stringify({
+      type: 'card-shown',
+      shownCard: res.value.shownCard,
+      refutedBy: pending.refuterId,
+    }))
+  }
+  room.pendingResolution = {
+    askerId: pending.askerId,
+    guess: pending.guess,
+    refutedById: pending.refuterId,
+    shownCard: res.value.shownCard,
+    acknowledged: [],
+  }
+  state.pendingRefutation = null
+  broadcastState(room)
+  updateRoomTimers(room)
+  return true
+}
+
+function clearPendingResolution(room: Room): boolean {
+  if (!room.gameState || !room.pendingResolution) return false
+
+  for (const p of room.players) {
+    if (!room.pendingResolution.acknowledged.includes(p.id)) {
+      room.pendingResolution.acknowledged.push(p.id)
+    }
+  }
+  room.pendingResolution = null
+  endSuggestion(room.gameState)
+  broadcastState(room)
+  updateRoomTimers(room)
+  return true
+}
+
+function forceResolvePending(room: Room): boolean {
+  if (room.phase !== 'playing' || !room.gameState) return false
+  if (room.gameState.pendingRefutation) {
+    if (!autoResolveRefutation(room)) return false
+    clearPendingResolution(room)
+    return true
+  }
+  return clearPendingResolution(room)
+}
+
+function createDiagnosticRoom(name: string) {
+  const code = generateRoomCode()
+  const seed = randomBytes(6).toString('hex')
+  const hostId = `player-${randomBytes(6).toString('hex')}`
+  const players: Player[] = [
+    { id: hostId, name, connected: false },
+    ...Array.from({ length: 5 }, (_, i) => ({
+      id: `dev-${code}-${i + 1}`,
+      name: `DEV-${i + 2}`,
+      connected: false,
+    })),
+  ]
+  const room: Room = {
+    code,
+    seed,
+    phase: 'playing',
+    players,
+    gameState: null,
+    hostId,
+    dev: true,
+    devOwnerId: hostId,
+  }
+  room.gameState = createGame({
+    id: code,
+    seed,
+    players: players.map((p) => ({ id: p.id, name: p.name })),
+  })
+  rooms.set(code, room)
+  updateRoomTimers(room)
+  return { code, playerId: hostId, players }
+}
+
+async function handleDevMessage(room: Room, ws: WebSocket, player: Player, message: any) {
+  requireDevToken(message.token)
+  if (!room.dev) throw new Error('Dev tools only work in a dev room')
+
+  if (message.action === 'slot') {
+    const targetId = message.payload?.playerId
+    if (!room.players.some((p) => p.id === targetId)) throw new Error('Unknown dev slot')
+    devViews.set(ws, targetId)
+    broadcastState(room)
+    return
+  }
+
+  if (message.action === 'intel') {
+    const state = room.gameState
+    if (!state) throw new Error('Game not active')
+    ws.send(JSON.stringify({
+      type: 'dev-intel',
+      intel: {
+        envelope: state.envelope,
+        players: state.players.map((p) => ({ id: p.id, name: p.name, hand: p.hand })),
+      },
+    }))
+    return
+  }
+
+  if (message.action === 'control') {
+    if (room.phase !== 'playing' || !room.gameState) throw new Error('Game not active')
+    const control = message.payload?.control
+
+    if (control === 'resolve-refute') {
+      if (!forceResolvePending(room)) throw new Error('No pending step to resolve')
+      return
+    }
+
+    const targetId = message.payload?.playerId
+    const target = room.gameState.players.find((p) => p.id === targetId)
+    if (!target) throw new Error('Unknown dev slot')
+
+    if (control === 'set-turn') {
+      if (room.gameState.pendingRefutation || room.pendingResolution) {
+        throw new Error('Resolve pending step first')
+      }
+      room.gameState.activePlayerIndex = room.gameState.players.findIndex((p) => p.id === targetId)
+      broadcastState(room)
+      updateRoomTimers(room)
+      return
+    }
+
+    if (control === 'set-ap') {
+      const amount = Number(message.payload?.value)
+      if (!Number.isFinite(amount)) throw new Error('Invalid AP value')
+      target.ap = Math.max(0, Math.min(9, Math.floor(amount)))
+      broadcastState(room)
+      updateRoomTimers(room)
+      return
+    }
+
+    throw new Error('Unknown dev control')
+  }
+
+  if (message.action === 'exit') {
+    if (room.devOwnerId === player.id) {
+      dissolveRoom(room)
+    } else {
+      devViews.delete(ws)
+      ws.send(JSON.stringify({ type: 'dev-exited' }))
+    }
+    return
+  }
+
+  throw new Error('Unknown dev action')
 }
 
 export function updateRoomTimers(room: Room) {
@@ -167,37 +382,14 @@ export function updateRoomTimers(room: Room) {
     return
   }
 
+  if (room.pendingResolution) {
+    return
+  }
+
   const timers: RoomTimers = {}
 
   if (room.gameState.pendingRefutation) {
-    const pending = room.gameState.pendingRefutation
-    timers.refuteTimer = setTimeout(() => {
-      if (room.phase !== 'playing' || !room.gameState) return
-      const refuter = room.players.find((p) => p.id === pending.refuterId)
-      const firstCard = pending.matchingCards[0]
-      const res = submitRefutation(room.gameState!, pending.refuterId, firstCard.id)
-      if (res.ok) {
-        broadcastToRoom(room, {
-          type: 'log',
-          message: `${refuter?.name || 'Someone'}'s refutation timed out. Auto-refuted.`,
-        })
-
-        const askerWs = activeConnections.get(pending.askerId)
-        if (askerWs && askerWs.readyState === WebSocket.OPEN) {
-          askerWs.send(
-            JSON.stringify({
-              type: 'card-shown',
-              shownCard: res.value.shownCard,
-              refutedBy: pending.refuterId,
-            }),
-          )
-        }
-
-        endSuggestion(room.gameState!)
-        broadcastState(room)
-        updateRoomTimers(room)
-      }
-    }, timeouts.refute)
+    timers.refuteTimer = setTimeout(() => autoResolveRefutation(room), timeouts.refute)
   } else {
     const activePlayer = room.gameState.players[room.gameState.activePlayerIndex]
     timers.turnTimer = setTimeout(() => {
@@ -221,6 +413,7 @@ async function handlePlayerMessage(room: Room, player: Player, message: any) {
   const type = message.type
 
   if (type === 'start') {
+    if (player.id !== room.hostId) throw new Error('Only the host can start the game')
     if (room.phase !== 'lobby') throw new Error('Game already started')
     if (room.players.length < 3) throw new Error('Need at least 3 players')
 
@@ -233,6 +426,12 @@ async function handlePlayerMessage(room: Room, player: Player, message: any) {
 
     broadcastToRoom(room, { type: 'log', message: 'Game started!' })
     broadcastState(room)
+    return
+  }
+
+  if (type === 'dissolve') {
+    if (player.id !== room.hostId) throw new Error('Only the host can dissolve the room')
+    dissolveRoom(room)
     return
   }
 
@@ -278,7 +477,7 @@ async function handlePlayerMessage(room: Room, player: Player, message: any) {
           message: `${refuter?.name || 'Someone'} refuted ${player.name}'s suggestion.`,
         })
 
-        const askerWs = activeConnections.get(player.id)
+        const askerWs = activeSocketForPlayer(room, player.id)
         if (askerWs && askerWs.readyState === WebSocket.OPEN) {
           askerWs.send(
             JSON.stringify({
@@ -294,7 +493,13 @@ async function handlePlayerMessage(room: Room, player: Player, message: any) {
           message: `Nobody could refute ${player.name}'s suggestion.`,
         })
       }
-      endSuggestion(room.gameState)
+      room.pendingResolution = {
+        askerId: player.id,
+        guess,
+        refutedById: res.value.refutedBy,
+        shownCard: res.value.shownCard,
+        acknowledged: []
+      }
       broadcastState(room)
     }
     return
@@ -313,7 +518,7 @@ async function handlePlayerMessage(room: Room, player: Player, message: any) {
       message: `${player.name} refuted ${asker.name}'s suggestion.`,
     })
 
-    const askerWs = activeConnections.get(asker.id)
+    const askerWs = activeSocketForPlayer(room, asker.id)
     if (askerWs && askerWs.readyState === WebSocket.OPEN) {
       askerWs.send(
         JSON.stringify({
@@ -323,7 +528,37 @@ async function handlePlayerMessage(room: Room, player: Player, message: any) {
         }),
       )
     }
-    endSuggestion(room.gameState)
+
+    room.pendingResolution = {
+      askerId: asker.id,
+      guess: room.gameState.pendingRefutation!.guess,
+      refutedById: player.id,
+      shownCard: res.value.shownCard,
+      acknowledged: []
+    }
+    room.gameState.pendingRefutation = null
+    broadcastState(room)
+    return
+  }
+
+  if (type === 'continue') {
+    if (!room.pendingResolution) {
+      throw new Error('No pending suggestion resolution')
+    }
+    if (!room.pendingResolution.acknowledged.includes(player.id)) {
+      room.pendingResolution.acknowledged.push(player.id)
+    }
+
+    const activeConnectedPlayerIds = room.players.filter((p) => p.connected).map((p) => p.id)
+    const allDone = activeConnectedPlayerIds.every((id) =>
+      room.pendingResolution!.acknowledged.includes(id)
+    )
+
+    if (allDone) {
+      room.pendingResolution = null
+      endSuggestion(room.gameState)
+      updateRoomTimers(room)
+    }
     broadcastState(room)
     return
   }
@@ -386,7 +621,7 @@ const server = http.createServer(async (req, res) => {
 
   res.setHeader('Access-Control-Allow-Origin', '*')
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
 
   if (method === 'OPTIONS') {
     res.writeHead(204)
@@ -395,6 +630,43 @@ const server = http.createServer(async (req, res) => {
   }
 
   try {
+    if (method === 'POST' && pathName === '/dev/unlock') {
+      const devPassword = process.env.DEV_PASSWORD || '3NT0T'
+      const body = await readJsonBody(req)
+      if (body.password !== devPassword) {
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Wrong password' }))
+        return
+      }
+      const token = randomBytes(24).toString('hex')
+      devTokens.add(token)
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ token }))
+      return
+    }
+
+    if (method === 'POST' && pathName === '/dev/room') {
+      const body = await readJsonBody(req)
+      const auth = req.headers.authorization
+      const token = typeof auth === 'string' && auth.startsWith('Bearer ')
+        ? auth.slice(7)
+        : body.token
+      if (typeof token !== 'string' || !devTokens.has(token)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Invalid dev token' }))
+        return
+      }
+      const name = (body.name || '').trim()
+      if (!name) {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Name is required' }))
+        return
+      }
+      res.writeHead(201, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(createDiagnosticRoom(name)))
+      return
+    }
+
     if (method === 'POST' && pathName === '/rooms') {
       const body = await readJsonBody(req)
       const seed = body.seed || Math.random().toString(36).substring(2, 9)
@@ -406,6 +678,7 @@ const server = http.createServer(async (req, res) => {
         phase: 'lobby',
         players: [],
         gameState: null,
+        hostId: '',
       })
       res.writeHead(201, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ code }))
@@ -449,7 +722,11 @@ const server = http.createServer(async (req, res) => {
       }
 
       const playerId = `player-${Math.random().toString(36).substring(2, 9)}`
+      const isFirstPlayer = room.players.length === 0
       room.players.push({ id: playerId, name, connected: false })
+      if (isFirstPlayer) {
+        room.hostId = playerId
+      }
 
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ playerId, name }))
@@ -530,7 +807,15 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
   ws.on('message', async (data) => {
     try {
       const message = JSON.parse(data.toString())
-      await handlePlayerMessage(room, player, message)
+      if (message.type === 'dev') {
+        await handleDevMessage(room, ws, player, message)
+        return
+      }
+      const viewedId = devViews.get(ws)
+      const actingPlayer = viewedId
+        ? room.players.find((p) => p.id === viewedId) || player
+        : player
+      await handlePlayerMessage(room, actingPlayer, message)
       updateRoomTimers(room)
     } catch (err: any) {
       ws.send(JSON.stringify({ type: 'error', message: err.message || 'Error' }))
@@ -539,7 +824,9 @@ wss.on('connection', (ws: WebSocket, req: http.IncomingMessage) => {
 
   ws.on('close', () => {
     player.connected = false
+    devViews.delete(ws)
     activeConnections.delete(playerId)
+    if (rooms.get(code) !== room) return
     broadcastToRoom(room, { type: 'log', message: `${player.name} disconnected.` })
     broadcastState(room)
     // Update timers (if they disconnected on their turn, or during refutation, this could update state if they disconnect,

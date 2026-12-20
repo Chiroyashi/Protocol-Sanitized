@@ -5,6 +5,9 @@ import { AddressInfo } from 'node:net'
 import { WebSocket } from 'ws'
 import { server, rooms, activeConnections, timeouts, clearRoomTimers } from './server'
 
+const DEV_TEST_PASSWORD = 'test-dev-password'
+process.env.DEV_PASSWORD = DEV_TEST_PASSWORD
+
 function request(
   method: string,
   url: string,
@@ -135,9 +138,9 @@ test('server REST API and WebSocket flow', async (t) => {
         if (msg.type === 'state') resolve(msg.state)
       })
     })
-    ws1.send(JSON.stringify({ type: 'move', payload: { targetId: 'target-core-db' } }))
+    ws1.send(JSON.stringify({ type: 'move', payload: { targetId: 'room-study' } }))
     const stateAfterMove = await movePromise
-    assert.equal(stateAfterMove.players[0].location, 'target-core-db')
+    assert.equal(stateAfterMove.players[0].location, 'room-study')
     assert.equal(stateAfterMove.players[0].ap, 2)
 
     // Test End Turn via WebSocket
@@ -244,10 +247,10 @@ test('server REST API and WebSocket flow', async (t) => {
 
     const room = rooms.get(code)!
     const state = room.gameState!
-    state.players[0].location = 'target-core-db'
+    state.players[0].location = 'room-study'
     state.players[1].hand = [
-      { id: 'hacker-apex', name: 'Apex', category: 'hacker' },
-      { id: 'vector-ransomware', name: 'Ransomware', category: 'vector' }
+      { id: 'suspect-scarlett', name: 'Miss Scarlett', category: 'suspect' },
+      { id: 'weapon-candlestick', name: 'Candlestick', category: 'weapon' }
     ]
 
     const cardShownPromise = new Promise<any>((resolve) => {
@@ -263,19 +266,213 @@ test('server REST API and WebSocket flow', async (t) => {
       type: 'suggest',
       payload: {
         guess: {
-          hacker: 'hacker-apex',
-          vector: 'vector-ransomware',
-          target: 'target-core-db'
+          suspect: 'suspect-scarlett',
+          weapon: 'weapon-candlestick',
+          room: 'room-study'
         }
       }
     }))
 
     const cardShown = await cardShownPromise
-    assert.equal(cardShown.shownCard.id, 'hacker-apex')
+    assert.equal(cardShown.shownCard.id, 'suspect-scarlett')
     assert.equal(cardShown.refutedBy, p2Id)
 
     for (const ws of sockets) {
       ws.close()
     }
+  })
+
+  await t.test('Host room features (start restriction, dissolve)', async () => {
+    const resRoom = await request('POST', `${baseUrl}/rooms`, { seed: 'host-test-seed' })
+    const code = resRoom.body.code
+
+    const p1 = (await request('POST', `${baseUrl}/rooms/${code}/join`, { name: 'Aida' })).body.playerId
+    const p2 = (await request('POST', `${baseUrl}/rooms/${code}/join`, { name: 'Bram' })).body.playerId
+    const p3 = (await request('POST', `${baseUrl}/rooms/${code}/join`, { name: 'Cleo' })).body.playerId
+
+    const snapshot = (await request('GET', `${baseUrl}/rooms/${code}?playerId=${p1}`)).body
+    assert.equal(snapshot.hostId, p1)
+
+    const sockets: WebSocket[] = []
+    const connectWS = (playerId: string) => {
+      return new Promise<WebSocket>((resolve, reject) => {
+        const ws = new WebSocket(`${wsUrl}?room=${code}&playerId=${playerId}`)
+        ws.on('open', () => resolve(ws))
+        ws.on('error', reject)
+        sockets.push(ws)
+      })
+    }
+
+    const ws1 = await connectWS(p1)
+    const ws2 = await connectWS(p2)
+    const ws3 = await connectWS(p3)
+
+    await new Promise((r) => setTimeout(r, 20))
+
+    const errorPromise = new Promise<any>((resolve) => {
+      ws2.on('message', (data) => {
+        const msg = JSON.parse(data.toString())
+        if (msg.type === 'error') resolve(msg)
+      })
+    })
+
+    ws2.send(JSON.stringify({ type: 'start' }))
+    const errMsg = await errorPromise
+    assert.match(errMsg.message, /only the host/i)
+
+    const snapshotLobby = (await request('GET', `${baseUrl}/rooms/${code}?playerId=${p1}`)).body
+    assert.equal(snapshotLobby.phase, 'lobby')
+
+    const errorPromise2 = new Promise<any>((resolve) => {
+      ws2.once('message', (data) => {
+        const msg = JSON.parse(data.toString())
+        if (msg.type === 'error') resolve(msg)
+      })
+    })
+
+    ws2.send(JSON.stringify({ type: 'dissolve' }))
+    const errMsg2 = await errorPromise2
+    assert.match(errMsg2.message, /only the host/i)
+
+    const dissolvedPromise1 = new Promise<any>((resolve) => {
+      ws1.on('message', (data) => {
+        const msg = JSON.parse(data.toString())
+        if (msg.type === 'dissolved') resolve(msg)
+      })
+    })
+    const dissolvedPromise2 = new Promise<any>((resolve) => {
+      ws2.on('message', (data) => {
+        const msg = JSON.parse(data.toString())
+        if (msg.type === 'dissolved') resolve(msg)
+      })
+    })
+
+    ws1.send(JSON.stringify({ type: 'dissolve' }))
+    await Promise.all([dissolvedPromise1, dissolvedPromise2])
+
+    const snapshotDeleted = await request('GET', `${baseUrl}/rooms/${code}?playerId=${p1}`)
+    assert.equal(snapshotDeleted.statusCode, 404)
+
+    for (const ws of sockets) {
+      ws.close()
+    }
+  })
+
+  await t.test('developer tools unlock, diagnostic room, takeover and cleanup', async () => {
+    const badUnlock = await request('POST', `${baseUrl}/dev/unlock`, { password: 'wrong' })
+    assert.equal(badUnlock.statusCode, 401)
+
+    const originalDevPassword = process.env.DEV_PASSWORD
+    delete process.env.DEV_PASSWORD
+    try {
+      const defaultUnlock = await request('POST', `${baseUrl}/dev/unlock`, { password: '3NT0T' })
+      assert.equal(defaultUnlock.statusCode, 200)
+    } finally {
+      process.env.DEV_PASSWORD = originalDevPassword
+    }
+
+    const unlock = await request('POST', `${baseUrl}/dev/unlock`, { password: DEV_TEST_PASSWORD })
+    assert.equal(unlock.statusCode, 200)
+    const token = unlock.body.token
+    assert.ok(token)
+
+    const created = await request('POST', `${baseUrl}/dev/room`, { name: 'DevHost', token })
+    assert.equal(created.statusCode, 201)
+    assert.equal(created.body.players.length, 6)
+    assert.equal(created.body.players[0].id, created.body.playerId)
+    const code = created.body.code
+    const hostId = created.body.playerId
+    const slot2 = created.body.players[1].id
+    const slot3 = created.body.players[2].id
+    assert.equal(rooms.get(code)?.dev, true)
+    assert.equal(rooms.get(code)?.phase, 'playing')
+
+    const ws = await new Promise<WebSocket>((resolve, reject) => {
+      const socket = new WebSocket(`${wsUrl}?room=${code}&playerId=${hostId}`)
+      socket.on('open', () => resolve(socket))
+      socket.on('error', reject)
+    })
+
+    const waitFor = (label: string, predicate: (msg: any) => boolean) => new Promise<any>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        ws.off('message', handler)
+        reject(new Error(`Timed out waiting for ${label}`))
+      }, 1000)
+      const handler = (data: any) => {
+        const msg = JSON.parse(data.toString())
+        if (predicate(msg)) {
+          clearTimeout(timer)
+          ws.off('message', handler)
+          resolve(msg)
+        }
+      }
+      ws.on('message', handler)
+    })
+
+    await new Promise((r) => setTimeout(r, 20))
+
+    ws.send(JSON.stringify({ type: 'dev', token, action: 'intel' }))
+    const intelMsg = await waitFor('intel', (msg) => msg.type === 'dev-intel')
+    assert.equal(intelMsg.intel.players.length, 6)
+    assert.ok(intelMsg.intel.envelope.suspect)
+
+    ws.send(JSON.stringify({ type: 'dev', token: 'bad', action: 'intel' }))
+    const badTokenMsg = await waitFor('bad token', (msg) => msg.type === 'error' && /dev token/i.test(msg.message))
+    assert.match(badTokenMsg.message, /dev token/i)
+
+    ws.send(JSON.stringify({ type: 'dev', token, action: 'slot', payload: { playerId: slot2 } }))
+    const slotState = await waitFor('slot state', (msg) => msg.type === 'state')
+    assert.ok(slotState.state.players.find((p: any) => p.id === slot2).hand)
+
+    ws.send(JSON.stringify({
+      type: 'dev',
+      token,
+      action: 'control',
+      payload: { control: 'set-turn', playerId: slot2 },
+    }))
+    const turnState = await waitFor('turn state', (msg) => msg.type === 'state' && msg.state.activePlayerIndex === 1)
+    assert.equal(turnState.state.activePlayerIndex, 1)
+
+    ws.send(JSON.stringify({
+      type: 'dev',
+      token,
+      action: 'control',
+      payload: { control: 'set-ap', playerId: slot2, value: 3 },
+    }))
+    const apState = await waitFor('ap state', (msg) => msg.type === 'state' && msg.state.players[1].ap === 3)
+    assert.equal(apState.state.players[1].ap, 3)
+
+    ws.send(JSON.stringify({ type: 'move', payload: { targetId: 'room-study' } }))
+    const moveState = await waitFor('move state', (msg) => msg.type === 'state' && msg.state.players[1].location === 'room-study')
+    assert.equal(moveState.state.players[1].location, 'room-study')
+
+    const refuterHand = intelMsg.intel.players.find((p: any) => p.id === slot3).hand
+    const suspect = refuterHand.find((c: any) => c.category === 'suspect')?.id || 'suspect-scarlett'
+    const weapon = refuterHand.find((c: any) => c.category === 'weapon')?.id || 'weapon-candlestick'
+    ws.send(JSON.stringify({
+      type: 'suggest',
+      payload: { guess: { suspect, weapon, room: 'room-study' } },
+    }))
+    await waitFor('pending state', (msg) => msg.type === 'state' && (
+      !!msg.state.pendingRefutation || !!msg.state.pendingResolution
+    ))
+
+    ws.send(JSON.stringify({
+      type: 'dev',
+      token,
+      action: 'control',
+      payload: { control: 'resolve-refute' },
+    }))
+    const resolvedState = await waitFor('resolved state', (msg) => msg.type === 'state' && (
+      !msg.state.pendingRefutation && !msg.state.pendingResolution
+    ))
+    assert.equal(resolvedState.state.pendingRefutation, null)
+    assert.equal(resolvedState.state.pendingResolution, null)
+
+    const dissolved = waitFor('dissolved', (msg) => msg.type === 'dissolved')
+    ws.send(JSON.stringify({ type: 'dev', token, action: 'exit' }))
+    await dissolved
+    assert.equal(rooms.has(code), false)
+    ws.close()
   })
 })
